@@ -59,6 +59,60 @@ fun run () = let
   val () = checkInt "scan stops on truncated data"
              (0, List.length (M.scan [0x82, 0x82, 0xAA]))  (* el1 wants 2 data bytes, only 1 *)
 
+  val () = section "sizes and ids of 2^31 or more"
+  fun known (SOME (M.Known v, rest)) =
+        LargeInt.toString v ^ " +" ^ Int.toString (List.length rest)
+    | known (SOME (M.Unknown, rest)) = "unknown +" ^ Int.toString (List.length rest)
+    | known NONE = "none"
+  fun shown bs = known (M.readDataSize bs)
+  fun total f = (f (); true) handle _ => false
+  val () = checkString "readDataSize 2^31 - 1" ("2147483647 +0", shown [0x08,0x7F,0xFF,0xFF,0xFF])
+  val () = checkString "readDataSize 2^31" ("2147483648 +1", shown [0x08,0x80,0,0,0,9])
+  val () = checkString "readDataSize 2^56 - 2, the largest"
+             ("72057594037927934 +0", shown [0x01,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFE])
+  val () = check "readSize 2^31 - 1" (M.readSize [0x08,0x7F,0xFF,0xFF,0xFF] = SOME (2147483647, []))
+  val () = check "readSize 2^31 does not raise"
+             (total (fn () => M.readSize [0x08,0x80,0,0,0]))
+  val () = check "readId keeps a 4-byte id" (M.readId [0x1F,0xFF,0xFF,0xFF] = SOME (0x1FFFFFFF, []))
+  val () = check "5-byte id -> NONE" ((M.readId [0x08,0,0,0,0] = NONE) handle _ => false)
+  val () = check "scan stops at a 5-byte id" ((M.scan [0x08,0,0,0,0,0x80] = []) handle _ => false)
+  val () = check "scan stops at a size of 2^31"
+             ((M.scan [0x82,0x81,0, 0x83,0x08,0x80,0,0,0,1,2] = [M.Element {id = 0x82, size = 1}])
+              handle _ => false)
+  val () = check "parseHeader with a size of 2^31 does not raise"
+             (total (fn () => M.parseHeader (M.ebmlMagic @ [0x08,0x80,0,0,0])))
+
+  val () = section "unknown size"
+  fun ones 1 = [0xFF] | ones 2 = [0x7F,0xFF] | ones 3 = [0x3F,0xFF,0xFF]
+    | ones 4 = [0x1F,0xFF,0xFF,0xFF] | ones 5 = [0x0F,0xFF,0xFF,0xFF,0xFF]
+    | ones 6 = [0x07,0xFF,0xFF,0xFF,0xFF,0xFF] | ones 7 = [0x03,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF]
+    | ones _ = [0x01,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF]
+  val widths = [1,2,3,4,5,6,7,8]
+  val () = check "all-ones is Unknown at every width"
+             (List.all (fn w => shown (ones w) = "unknown +0") widths)
+  val () = check "readSize of it is NONE"
+             ((List.all (fn w => M.readSize (ones w) = NONE) widths) handle _ => false)
+  val () = checkString "one below it is a size" ("126 +0", shown [0xFE])
+  val () = checkString "127 in two bytes is a size" ("127 +0", shown [0x40,0x7F])
+  val segment = [0x18,0x53,0x80,0x67]
+  val body = [0xEC,0x80] @ List.tabulate (125, fn _ => 0) @ [0x82,0x80]
+  val () = check "scan: an unknown-size element is the last one"
+             (M.scan (segment @ [0xFF] @ body) = [M.Element {id = 0x18538067, size = 129}])
+  val () = check "scan: 8-byte unknown size after another element"
+             ((M.scan (M.ebmlMagic @ [0x80] @ segment @ ones 8 @ body)
+                = [M.Element {id = 0x1A45DFA3, size = 0}, M.Element {id = 0x18538067, size = 129}])
+              handle _ => false)
+  val () = check "scan: unknown size with nothing after it"
+             (M.scan (segment @ [0xFF]) = [M.Element {id = 0x18538067, size = 0}])
+
+  val () = section "values that are not bytes"
+  val () = check "readSize, 0x102 inside" (M.readSize [0x40, 0x102] = NONE)
+  val () = check "readSize, ~1 inside" (M.readSize [0x40, ~1] = NONE)
+  val () = check "readSize, 0x102 first" (M.readSize [0x102] = NONE)
+  val () = check "readId, 0x100 inside" (M.readId [0x40, 0x100] = NONE)
+  val () = check "bytes after the VINT are not looked at"
+             (M.readSize [0x40, 0x02, 0x102] = SOME (2, [0x102]))
+
   val () = section "parseHeader returns id/size"
   val hdr = Option.valOf (M.parseHeader (M.ebmlMagic @ [0x83, 0x01, 0x02, 0x03]))
   val () = checkInt "header id" (0x1A45DFA3, #id hdr)
