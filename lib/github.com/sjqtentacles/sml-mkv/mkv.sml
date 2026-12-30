@@ -18,48 +18,64 @@ struct
             else go (Word.toInt (Word.>> (Word.fromInt mask, 0w1)), len + 1)
       in go (0x80, 1) end
 
-  (* Read a `len`-byte big-endian integer from `bytes`, masking the first byte
-     with `firstMask` (0xFF keeps the marker, a narrower mask strips it). *)
-  fun readN (bytes, firstMask) =
+  datatype size = Known of LargeInt.int | Unknown
+
+  (* Split off the VINT at the front of `bytes`. NONE if it is empty, truncated,
+     longer than `maxLen`, or has a value outside 0..255 in it. *)
+  fun takeVint maxLen bytes =
     case bytes of
         [] => NONE
       | first :: _ =>
           let val len = vintLength first
-          in if List.length bytes < len then NONE
+          in if len > maxLen orelse List.length bytes < len then NONE
              else
                let val taken = List.take (bytes, len)
-                   val rest = List.drop (bytes, len)
-                   fun fold ([], _, acc) = acc
-                     | fold (b :: bs, i, acc) =
-                         let val mask = if i = 0 then firstMask else 0xFF
-                             val v = Word.toInt (Word.andb (Word.fromInt b, Word.fromInt mask))
-                         in fold (bs, i + 1, acc * 256 + v) end
-               in SOME (fold (taken, 0, 0), rest) end
+               in if List.all (fn b => b >= 0 andalso b <= 0xFF) taken
+                  then SOME (len, taken, List.drop (bytes, len))
+                  else NONE end
           end handle Vint _ => NONE
 
-  fun readId bytes = readN (bytes, 0xFF)
+  fun bigEndian bytes =
+    List.foldl (fn (b, acc) => acc * 256 + LargeInt.fromInt b)
+               (0 : LargeInt.int) bytes
+
+  (* An id has at most 4 bytes, so with its marker it is below 2^29. *)
+  fun readId bytes =
+    case takeVint 4 bytes of
+        NONE => NONE
+      | SOME (_, taken, rest) => SOME (LargeInt.toInt (bigEndian taken), rest)
+
+  (* A size keeps the 7 * len bits after the marker; all of them set is the
+     reserved "unknown size". *)
+  fun readDataSize bytes =
+    case takeVint 8 bytes of
+        NONE => NONE
+      | SOME (len, taken, rest) =>
+          let val marker = IntInf.pow (2, 7 * len)
+              val v = bigEndian taken - marker
+          in SOME (if v = marker - 1 then Unknown else Known v, rest) end
 
   fun readSize bytes =
-    case bytes of
-        [] => NONE
-      | first :: _ =>
-          let val len = vintLength first
-              (* strip the marker bit: keep the low (8 - len) bits of byte 0 *)
-              val firstMask = Word.toInt (Word.<< (0w1, Word.fromInt (8 - len))) - 1
-          in readN (bytes, firstMask) end
-          handle Vint _ => NONE
+    case readDataSize bytes of
+        SOME (Known v, rest) =>
+          (SOME (LargeInt.toInt v, rest) handle Overflow => NONE)
+      | _ => NONE
 
   fun scan bytes =
     let fun loop (bs, acc) =
           case readId bs of
               NONE => List.rev acc
             | SOME (id, afterId) =>
-                case readSize afterId of
+                case readDataSize afterId of
                     NONE => List.rev acc
-                  | SOME (size, afterSize) =>
-                      if List.length afterSize < size then List.rev acc
-                      else loop (List.drop (afterSize, size),
-                                 Element { id = id, size = size } :: acc)
+                  | SOME (Unknown, afterSize) =>
+                      List.rev (Element { id = id, size = List.length afterSize } :: acc)
+                  | SOME (Known large, afterSize) =>
+                      if LargeInt.fromInt (List.length afterSize) < large then List.rev acc
+                      else
+                        let val size = LargeInt.toInt large
+                        in loop (List.drop (afterSize, size),
+                                 Element { id = id, size = size } :: acc) end
     in loop (bytes, []) end
 
   type header = { id : int, size : int }

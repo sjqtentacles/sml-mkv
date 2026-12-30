@@ -18,6 +18,8 @@ exception Vint of string
 val vintLength  : int -> int                       (* first byte -> 1..8       *)
 val readId      : int list -> (int * int list) option   (* marker bit kept     *)
 val readSize    : int list -> (int * int list) option   (* marker bit stripped *)
+datatype size = Known of LargeInt.int | Unknown
+val readDataSize : int list -> (size * int list) option (* any size, or unknown *)
 val scan        : int list -> element list
 val parseHeader : int list -> header option
 ```
@@ -26,20 +28,28 @@ val parseHeader : int list -> header option
 
 The first byte's most-significant set bit gives the VINT length (`0x80` -> 1
 byte, `0x40` -> 2, ... `0x01` -> 8). Element **ids** retain the marker bit;
-data **sizes** strip it.
+data **sizes** strip it. Ids have at most 4 bytes, and every byte must be in
+0..255, otherwise the result is `NONE`.
+
+`readSize` also gives `NONE` for a size that does not fit `int` (2^31 or more
+under MLton) and for the all-ones VINT that EBML reserves for "unknown size".
+`readDataSize` returns those as `Known n` and `Unknown`.
 
 ```sml
 Mkv.vintLength 0x82            (* 1 *)
 Mkv.vintLength 0x1A            (* 4 *)
 Mkv.readSize [0x82]            (* SOME (2, [])        — marker stripped *)
 Mkv.readSize [0x40, 0x02]      (* SOME (2, [])                          *)
+Mkv.readDataSize [0xFF]        (* SOME (Unknown, [])                    *)
 Mkv.readId   Mkv.ebmlMagic     (* SOME (0x1A45DFA3, []) — marker kept   *)
 ```
 
 ### Scanning top-level elements
 
 `scan` walks `(id, size)` pairs, skipping each element's `size` data bytes, and
-stops at end-of-input or the first truncated element.
+stops at end-of-input or the first truncated element. An element of unknown size
+extends to the end of the input, so it is the last one and its `size` is the
+number of bytes left.
 
 ```sml
 (* id 0x82, size 2, data AA BB; then id 0x83, size 1, data CC *)
@@ -60,8 +70,8 @@ Mkv.parseHeader [0x00, 0x45, 0xDF, 0xA3] (* NONE *)
   (VINTs, element ids, sizes, top-level scan). It does **not** interpret
   specific Matroska element semantics (Segment, Tracks, Clusters, codecs,
   timestamps) nor build a typed element tree beyond the flat top-level `scan`.
-- Sizes are decoded as plain integers; the "unknown size" all-ones VINT is not
-  given special treatment.
+- `scan` does not look inside an element of unknown size for the place where it
+  ends.
 
 ## Example
 
